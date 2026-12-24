@@ -22,6 +22,9 @@ def service(provider, monkeypatch):
     monkeypatch.setattr(service_app, "http", provider)
     monkeypatch.setattr(service_app, "PROVIDER_URL", "http://provider")
     service_app.LEDGER.clear()
+    # State added by the Part 3 fix. getattr keeps this fixture working on the original app.py too.
+    for name in ("SUBMISSIONS", "CALL_GENERATION"):
+        getattr(service_app, name, {}).clear()
     return TestClient(service_app.app, raise_server_exceptions=False)
 
 
