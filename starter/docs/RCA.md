@@ -14,7 +14,7 @@ Times as in `support/service.log`.
 | 26 Nov 00:50 to 03:27 | Sorrel batch: 16 businesses, 28 calls | lines 2 to 103 |
 | 26 Nov 02:04 to 02:14 | Provider returns 503 HTML. SRL-7323 and SRL-7326 fail on all 5 attempts (first call plus 4 retries 1 s apart). Not charged | lines 30 to 59 |
 | 26 Nov 02:34 | SRL-7332 gets `FAILED` E214 on all 5 attempts and is charged 5 times | lines 64 to 83 |
-| 26 Nov 14:59 | Last LLP answer in the old CamelCase format (BFL-243), handled fine | line 124 |
+| 26 Nov 14:59 | Last LLP answer in the old CamelCase format (BFL-243), handled fine | line 125 |
 | 27 Nov 00:54 to 03:47 | Sorrel batch: 18 businesses, 54 calls | lines 128 to 483 |
 | 27 Nov 01:03 | First LLP answer in the new snake_case format (SRL-7424). `KeyError: 'EntityName'`, HTTP 500, charge booked before the error. Repeats for all 6 LLPs in the batch, 5 attempts each | lines 132 to 176 |
 | 27 Nov 02:02 to 02:13 | Provider 503 again. SRL-7442 and SRL-7445 fail on all attempts. Not charged | lines 279 to 308 |
@@ -36,10 +36,10 @@ Times as in `support/service.log`.
 ## Root causes
 
 **1. The provider changed its LLP response format, and we indexed fields directly.**
-Before 26 Nov 14:59, LLPs came as `EntityName` / `IncorpDate: "17/03/2017"` (line 6). From 27 Nov 01:03 they came as `entity_name` / `incorp_date: "2017-03-17"` (line 133). `service/app.py` line 63 reads `entity["EntityName"]`, which raised `KeyError` (lines 135 to 139) and returned HTTP 500. This hit every LLP check: 6 Sorrel businesses and 2 Brightferry checks. The provider docs we have still only show the CamelCase format.
+Before 26 Nov 14:59, LLPs came as `EntityName` / `IncorpDate: "17/03/2017"` (line 7). From 27 Nov 01:03 they came as `entity_name` / `incorp_date: "2017-03-17"` (line 133). `service/app.py` line 63 reads `entity["EntityName"]`, which raised `KeyError` (lines 135 to 139) and returned HTTP 500. This hit every LLP check: 6 Sorrel businesses and 2 Brightferry checks. The provider docs we have still only show the CamelCase format.
 
 **2. Charges were booked for failures.**
-`book_charge` is called in a `finally` block (`service/app.py` lines 67 to 68), so it runs even when the response raises. Line 134 shows `charge_booked` written before the 500 on line 140. Separately, a provider `FAILED` answer returned `source_fault(billed=True)` (line 54), so E214 results were charged (line 65).
+`book_charge` is called in a `finally` block (`service/app.py` lines 67 to 68), so it runs even when the response raises. Line 134 shows `charge_booked` written before the 500 on line 140. Separately, a provider `FAILED` answer returned `source_fault(billed=True)` (line 54), so E214 results were charged (lines 65 to 66).
 
 **3. `X-Submission-Id` was logged but never used.**
 Every retry made a new provider lookup and a new charge. SRL-7424 shows 5 requests and 5 charges in 7 seconds (lines 132 to 176). That turned each failed business into 5 charges.

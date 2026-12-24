@@ -37,7 +37,7 @@ Try the wrapper:
 curl -s localhost:8001/v1/validate -H 'Content-Type: application/json' \
   -H 'X-Org-Id: org_demo' -H 'X-Submission-Id: SUB-1' -d '{"registration_number": "27BRKN2014PC481"}'
 curl -s localhost:8001/v1/billing -H 'X-Org-Id: org_demo'
-curl -s -X POST localhost:9000/_mode/slow     # next call returns REGISTRY_TIMEOUT after about 3.5 s
+curl -s -X POST localhost:9000/_mode/slow     # then a validate with a new submission id returns REGISTRY_TIMEOUT after about 3.5 s
 ```
 
 ## Design decisions and assumptions
@@ -135,3 +135,4 @@ About 6.5 hours of hands-on work, spread over 21 to 24 Dec around an eye infecti
 - In-memory state: charges, submission ids and the breaker would move to a database with a unique key on (org, submission id), and the breaker would be shared across processes.
 - Alerting from the RCA: on unreadable provider replies, and a daily check that charges equal successful responses.
 - The timeout is tested with `httpx.MockTransport`, as the brief suggests. I did not add a test against a real server in a thread. The `curl` above with `/_mode/slow` shows it by hand.
+- If an unexpected exception happens inside the wrapper, FastAPI still returns its plain 500 page. A catch-all handler that returns the envelope would close that gap.
