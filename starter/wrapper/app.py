@@ -26,6 +26,14 @@ CURRENCY = "INR"
 REG_PATTERN = re.compile(r"[0-9]{2}[A-Z]{4}[0-9]{4}[A-Z]{2}[0-9]{3}")
 IN_FLIGHT_WAIT_SECONDS = 15.0
 
+# Part 4: reliability settings.
+ATTEMPT_TIMEOUT_SECONDS = 3.5
+TOTAL_BUDGET_SECONDS = 11.0
+MAX_ATTEMPTS = 3
+RETRY_BACKOFF_SECONDS = (0.2, 0.5)  # pause before attempt 2 and attempt 3
+BREAKER_THRESHOLD = 5  # consecutive unhealthy attempts before we stop calling the provider
+BREAKER_COOLDOWN_SECONDS = 30.0
+
 MESSAGES = {
     None: "Company found.",
     "NO_MATCH": "No company matches this registration number.",
@@ -41,7 +49,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("wrapper")
 
 app = FastAPI(title="idto registry validation API")
-http = httpx.Client(timeout=10)
+http = httpx.Client(timeout=ATTEMPT_TIMEOUT_SECONDS)
 
 LOCK = threading.Lock()
 CHARGES: list[dict] = []
@@ -62,6 +70,44 @@ class Outcome:
     def __post_init__(self) -> None:
         if self.message is None:
             self.message = MESSAGES[self.error_code]
+
+
+class CircuitBreaker:
+    """Opens after BREAKER_THRESHOLD unhealthy attempts in a row, so customers fail fast while the provider is down.
+
+    After the cooldown it lets calls through again. One more unhealthy attempt opens it straight away;
+    a healthy one closes it.
+    """
+
+    def __init__(self, threshold: int, cooldown_seconds: float) -> None:
+        self.threshold = threshold
+        self.cooldown_seconds = cooldown_seconds
+        self.failures = 0
+        self.opened_at: float | None = None
+        self.lock = threading.Lock()
+
+    def allow(self) -> bool:
+        with self.lock:
+            if self.opened_at is None:
+                return True
+            if time.monotonic() - self.opened_at >= self.cooldown_seconds:
+                self.opened_at = None
+                self.failures = self.threshold - 1
+                return True
+            return False
+
+    def record(self, healthy: bool) -> None:
+        with self.lock:
+            if healthy:
+                self.failures = 0
+                self.opened_at = None
+                return
+            self.failures += 1
+            if self.failures >= self.threshold:
+                self.opened_at = time.monotonic()
+
+
+BREAKER = CircuitBreaker(BREAKER_THRESHOLD, BREAKER_COOLDOWN_SECONDS)
 
 
 @dataclass
@@ -163,16 +209,52 @@ def read_provider_reply(resp: httpx.Response, reg: str) -> Outcome:
     })
 
 
-def lookup(reg: str, call_id: str) -> Outcome:
+def attempt_once(reg: str, call_id: str, timeout: float) -> tuple[Outcome, bool]:
+    """One provider call. Returns (outcome, safe_to_retry)."""
     started = time.monotonic()
     try:
-        resp = http.post(f"{PROVIDER_URL}/api/v3/entity/fetch", json={"brn": reg}, headers={"X-Call-Id": call_id})
-    except httpx.HTTPError as exc:
+        resp = http.post(f"{PROVIDER_URL}/api/v3/entity/fetch", json={"brn": reg},
+                         headers={"X-Call-Id": call_id}, timeout=timeout)
+    except httpx.TimeoutException as exc:
+        # The provider may have served (and billed) a DONE answer we never received. Retrying here could
+        # make it bill us twice, so we give up and let the customer retry with the same submission id.
+        BREAKER.record(healthy=False)
         log.warning("provider_call error=%s elapsed_ms=%d", type(exc).__name__, (time.monotonic() - started) * 1000)
-        return Outcome("REGISTRY_FAILURE", provider_may_have_billed=True)
+        return Outcome("REGISTRY_TIMEOUT", provider_may_have_billed=True), False
+    except httpx.ConnectError as exc:
+        # The request never reached the provider, so nothing was billed: safe to retry.
+        BREAKER.record(healthy=False)
+        log.warning("provider_call error=%s elapsed_ms=%d", type(exc).__name__, (time.monotonic() - started) * 1000)
+        return Outcome("REGISTRY_FAILURE"), True
+    except httpx.HTTPError as exc:
+        BREAKER.record(healthy=False)
+        log.warning("provider_call error=%s elapsed_ms=%d", type(exc).__name__, (time.monotonic() - started) * 1000)
+        return Outcome("REGISTRY_FAILURE", provider_may_have_billed=True), False
+    BREAKER.record(healthy=resp.status_code < 500)
     outcome = read_provider_reply(resp, reg)
     log.info("provider_call http=%s outcome=%s elapsed_ms=%d",
              resp.status_code, outcome.error_code or "FOUND", (time.monotonic() - started) * 1000)
+    # Only a 5xx is retried: the provider did not answer, so it billed nothing. A 429 is billed by the
+    # provider, a timeout may have been billed, and every other answer will not change on a retry.
+    return outcome, resp.status_code >= 500
+
+
+def lookup(reg: str, call_id: str) -> Outcome:
+    """Call the provider with retries, inside the total budget. Every attempt reuses the same X-Call-Id."""
+    deadline = time.monotonic() + TOTAL_BUDGET_SECONDS
+    outcome: Outcome | None = None
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        if not BREAKER.allow():
+            log.warning("provider_call skipped reason=breaker_open attempt=%d", attempt)
+            return outcome or Outcome("REGISTRY_DOWN")
+        remaining = deadline - time.monotonic()
+        outcome, retry = attempt_once(reg, call_id, min(ATTEMPT_TIMEOUT_SECONDS, remaining))
+        if not retry or attempt == MAX_ATTEMPTS:
+            break
+        pause = RETRY_BACKOFF_SECONDS[attempt - 1]
+        if time.monotonic() + pause >= deadline:
+            break
+        time.sleep(pause)
     return outcome
 
 
